@@ -1,0 +1,17 @@
+[package]
+name = "intlinprog-cli"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+intlinprog-core = { path = "../intlinprog-core" }
+serde_json = "1"
+
+[[bin]]
+name = "intlinprog"
+path = "src/main.rs"
+
+[[bin]]
+name = "kernel"
+path = "../../benchmarks/kernel.rs"

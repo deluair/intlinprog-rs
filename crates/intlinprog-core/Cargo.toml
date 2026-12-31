@@ -1,0 +1,10 @@
+[package]
+name = "intlinprog-core"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+clarabel = "0.11.1"
+microlp = "0.9.0"
+serde = { version = "1", features = ["derive"] }

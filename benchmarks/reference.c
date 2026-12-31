@@ -1,84 +1,100 @@
 #define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <pthread.h>
 #include <time.h>
-enum { N=262144, M=256 };
-typedef struct { double cap, value, cost; } Point;
-static Point p[M];
-static double load[N], out[N];
 
-static void dispatch(void) {
-    for (int i=0; i<N; ++i) {
-        double d=load[i];
-        if (!(d>=0 && d<=p[M-1].cap)) return;
-        int lo=0, hi=M;
-        while (lo<hi) {
-            int mid=(lo+hi)/2;
-            if (p[mid].cap<d) lo=mid+1;
-            else hi=mid;
-        }
-        double base=lo?p[lo-1].value:0;
-        double cap=lo?p[lo-1].cap:0;
-        out[i]=base+(d-cap)*p[lo].cost;
+typedef struct {
+    const int16_t *data;
+    int64_t *out;
+    int first, last, n, w, k;
+} Job;
+
+static inline unsigned tick(int16_t x) { return x + 32768; }
+
+// Exact rolling capped-simplex objective. As in Rust, count/sum exclude ties.
+static void rolling(const int16_t *r, int n, int w, int64_t k, int64_t *out, uint32_t *freq) {
+    unsigned cut = tick(r[0]);
+    for (int t=0; t<w; ++t) {
+        unsigned v=tick(r[t]);
+        ++freq[v];
+        if (v<cut) cut=v;
     }
+    int64_t count=0, sum=0;
+    for (int t=0; t<=n-w; ++t) {
+        if (t) {
+            unsigned a=tick(r[t-1]), b=tick(r[t+w-1]);
+            --freq[a];
+            ++freq[b];
+            if (a>cut && b>cut) {
+                out[t]=out[t-1];
+                continue;
+            }
+            if (a<cut) {--count; sum-=a;}
+            if (b<cut) {++count; sum+=b;}
+        }
+        while (count>=k) {
+            int64_t f=freq[--cut];
+            count-=f;
+            sum-=f*cut;
+        }
+        while (count+freq[cut]<k) {
+            int64_t f=freq[cut];
+            count+=f;
+            sum+=f*cut++;
+        }
+        out[t]=k*32768-sum-(k-count)*cut;
+    }
+    for (int t=n-w;t<n;++t) freq[tick(r[t])]=0;
 }
-static long long ns(void) {
+static void *worker(void *arg) {
+    const Job *j=arg;
+    uint32_t *freq = calloc(65536, sizeof *freq);
+    assert(freq);
+    for (int i=j->first; i<j->last; ++i)
+        rolling(j->data+i*j->n,j->n,j->w,j->k,j->out+i*(j->n-j->w+1),freq);
+    free(freq);
+    return NULL;
+}
+static int64_t ns(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC,&t);
-    return (long long)t.tv_sec*1000000000+t.tv_nsec;
-}
-#include <string.h>
-// Dual simplex on the covering LP. Last row stores reduced costs and -z.
-enum { R=1024, V=R+1, B=R+V };
-static double tab[R+1][B+1];
-static double covering(void) {
-    memset(tab,0,sizeof(tab));
-    for (int j=0;j<V;j++) tab[R][j]=1+j*17%31;
-    for (int i=0;i<R;i++) {
-        tab[i][i]=tab[i][i+1]=-1;
-        tab[i][V+i]=1;
-        tab[i][B]=-(1+i*19%37);
-    }
-    for (;;) {
-        int r=0;
-        for (int i=1;i<R;i++) if (tab[i][B]<tab[r][B]) r=i;
-        if (tab[r][B]>=0) return -tab[R][B];
-        int k=-1;
-        for (int j=0;j<B;j++) {
-            if (tab[r][j]<0 && (k<0 || tab[R][j]/-tab[r][j]<tab[R][k]/-tab[r][k])) k=j;
-        }
-        if (k<0) return -1;
-        double pivot=tab[r][k];
-        for (int j=0;j<=B;j++) tab[r][j]/=pivot;
-        for (int i=0;i<=R;i++) {
-            double a=tab[i][k];
-            if (i==r || a==0) continue;
-            for (int j=0;j<=B;j++) tab[i][j]-=a*tab[r][j];
-        }
-    }
+    return (int64_t)t.tv_sec*1000000000+t.tv_nsec;
 }
 int main(int argc, char **argv) {
-    if (argc==2 && !strcmp(argv[1],"lp")) {
-        for (int run=0;run<10;run++) {
-            long long start=ns();
-            double z=covering();
-            long long elapsed=ns()-start;
-            if (run) printf("%lld %.17g\n",elapsed,z);
-        }
-        return 0;
-    }
-    double cap=0,value=0;
-    for (int j=0;j<M;++j) {
-        cap+=1+j%7;
-        value+=(j+1)*(1+j%7);
-        p[j]=(Point){cap,value,j+1};
-    }
-    for (int i=0;i<N;++i) load[i]=(i*37)%1019;
+    assert(argc==8);
+    int n=atoi(argv[3]), m=atoi(argv[4]), w=atoi(argv[5]), k=atoi(argv[6]), p=atoi(argv[7]);
+    assert(n>=w && k>0 && k<=w && p>0 && m>=p);
+    size_t size=(size_t)m*(n-w+1);
+    int16_t *data=malloc(sizeof *data*n*m);
+    int64_t *out=malloc(sizeof *out*size);
+    FILE *in=fopen(argv[1],"rb");
+    assert(in && data && out && fread(data,sizeof *data,(size_t)n*m,in)==(size_t)n*m);
+    fclose(in);
+    Job jobs[p];
+    pthread_t threads[p];
     for (int run=0;run<10;++run) {
-        long long start=ns();
-        dispatch();
-        long long elapsed=ns()-start;
-        double sum=0;
-        for (int i=0;i<N;++i) sum+=(i%13+1)*out[i];
-        if (run) printf("%lld %.17g\n",elapsed,sum);
+        int64_t start=ns();
+        int chunk=(m+p-1)/p;
+        for (int i=0;i<p;++i) {
+            int end=(i+1)*chunk;
+            jobs[i]=(Job){data,out,i*chunk,end<m?end:m,n,w,k};
+            if (i+1==p) worker(&jobs[i]);
+            else assert(!pthread_create(&threads[i],NULL,worker,&jobs[i]));
+        }
+        for (int i=0;i<p-1;++i) assert(!pthread_join(threads[i],NULL));
+        int64_t elapsed=ns()-start, sum=0;
+        for (size_t i=0;i<size;++i) sum+=(int64_t)(i%13+1)*out[i];
+        if (run) printf("%lld %lld\n",(long long)elapsed,(long long)sum);
     }
+    FILE *f=fopen(argv[2],"wb");
+    assert(f);
+    for (size_t i=0;i<size;++i) {
+        int32_t v=(int32_t)out[i];
+        assert(fwrite(&v,sizeof v,1,f)==1);
+    }
+    fclose(f);
+    return 0;
 }

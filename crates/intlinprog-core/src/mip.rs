@@ -2,11 +2,8 @@ use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 type Basis = microlp::Solution;
 
-fn extend(s: &Basis, vs: &[Variable], r: &Row) -> Result<Option<Basis>> {
-    match s
-        .clone()
-        .add_constraint(r.terms.iter().map(|&(i, a)| (vs[i], a)), Le, r.rhs)
-    {
+fn extend(s: Basis, vs: &[Variable], r: &Row) -> Result<Option<Basis>> {
+    match s.add_constraint(r.terms.iter().map(|&(i, a)| (vs[i], a)), Le, r.rhs) {
         Ok((o, _)) => optimal(o).map(Some),
         Err(microlp::Error::Infeasible) => Ok(None),
         Err(e) => Err(lp_error(e)),
@@ -62,6 +59,60 @@ impl Model {
             .collect()
     }
 
+    // Greedily choose high LP-value binary items, then shrink to a
+    // minimal overweight set. Restrict sums to exact integer arithmetic.
+    fn covers(&self, x: &[f64]) -> Vec<Row> {
+        let mut cuts = vec![];
+        for r in &self.le {
+            if r.rhs < 0.
+                || r.rhs.fract() != 0.
+                || r.rhs > 1e9
+                || r.terms.iter().any(|&(j, a)| {
+                    let v = &self.vars[j];
+                    a <= 0.
+                        || a > 1e9
+                        || a.fract() != 0.
+                        || !v.integer
+                        || v.lower != Some(0.)
+                        || v.upper != Some(1.)
+                })
+            {
+                continue;
+            }
+            let mut items = r.terms.clone();
+            items.sort_unstable_by(|&(i, a), &(j, b)| x[j].total_cmp(&x[i]).then(b.total_cmp(&a)));
+            let mut weight = 0.;
+            let Some(end) = items.iter().position(|&(_, a)| {
+                weight += a;
+                weight > r.rhs
+            }) else {
+                continue;
+            };
+            items.truncate(end + 1);
+            items.reverse();
+            items.retain(|&(_, a)| {
+                if weight - a > r.rhs {
+                    weight -= a;
+                    false
+                } else {
+                    true
+                }
+            });
+            if items.len() < 2 || items.iter().map(|&(j, _)| 1. - x[j]).sum::<f64>() >= 1. - 1e-7 {
+                continue;
+            }
+            items.sort_unstable_by_key(|&(j, _)| j);
+            cuts.push(Row {
+                rhs: (items.len() - 1) as f64,
+                terms: items.into_iter().map(|(j, _)| (j, 1.)).collect(),
+            });
+            if cuts.len() == 64 {
+                break;
+            }
+        }
+        cuts
+    }
+
     // Scale MIR by d - (b mod d) to keep coefficients integral.
     fn rounding(&self, x: &[f64]) -> Vec<(Row, bool)> {
         let mut out = vec![];
@@ -77,6 +128,8 @@ impl Model {
             let pure = r.terms.iter().all(|&(j, _)| self.vars[j].integer);
             let mut best = 1e-7;
             let mut cut = None;
+            let mut terms = Vec::with_capacity(r.terms.len());
+            let mut divisors = Vec::with_capacity(32);
             for d in r
                 .terms
                 .iter()
@@ -84,35 +137,39 @@ impl Model {
                 .filter(|&d| d > 1)
                 .take(32)
             {
+                if divisors.contains(&d) {
+                    continue;
+                }
+                divisors.push(d);
                 let b = r.rhs as i64;
                 let f = b.rem_euclid(d);
                 if f == 0 {
                     continue;
                 }
                 let scale = if pure { 1 } else { d - f };
-                let terms = r
-                    .terms
-                    .iter()
-                    .filter_map(|&(j, a)| {
-                        let a = a as i64;
-                        let k = if !self.vars[j].integer {
-                            a.min(0)
-                        } else if pure {
-                            a.div_euclid(d)
-                        } else {
-                            scale * a.div_euclid(d) + (a.rem_euclid(d) - f).max(0)
-                        };
-                        (k != 0).then_some((j, k as f64))
-                    })
-                    .collect();
-                let row = Row {
-                    terms,
-                    rhs: (scale * b.div_euclid(d)) as f64,
-                };
-                let violation = (row.activity(x) - row.rhs) / scale as f64;
+                terms.clear();
+                terms.extend(r.terms.iter().filter_map(|&(j, a)| {
+                    let a = a as i64;
+                    let k = if !self.vars[j].integer {
+                        a.min(0)
+                    } else if pure {
+                        a.div_euclid(d)
+                    } else {
+                        scale * a.div_euclid(d) + (a.rem_euclid(d) - f).max(0)
+                    };
+                    (k != 0).then_some((j, k as f64))
+                }));
+                let rhs = (scale * b.div_euclid(d)) as f64;
+                let violation =
+                    (terms.iter().map(|&(i, a)| x[i] * a).sum::<f64>() - rhs) / scale as f64;
                 if violation > best {
                     best = violation;
-                    cut = Some(row);
+                    let row = cut.get_or_insert_with(|| Row {
+                        terms: Vec::new(),
+                        rhs,
+                    });
+                    row.rhs = rhs;
+                    row.terms.clone_from(&terms);
                 }
             }
             if let Some(c) = cut {
@@ -147,12 +204,12 @@ impl Model {
                     (t - 1.).max(v.lower.unwrap())
                 };
             }
-            let mut fixed = self.clone();
+            let mut fixed = self.vars.clone();
             for (&i, &t) in ints.iter().zip(&target) {
-                fixed.vars[i].lower = Some(t);
-                fixed.vars[i].upper = Some(t);
+                fixed[i].lower = Some(t);
+                fixed[i].upper = Some(t);
             }
-            let (p, vs) = fixed.problem();
+            let (p, vs) = self.problem_with(&fixed);
             match p.solve() {
                 Ok(o) => {
                     let mut z = values(&optimal(o)?, &vs);
@@ -164,11 +221,11 @@ impl Model {
                 Err(microlp::Error::Infeasible) => (),
                 Err(e) => return Err(lp_error(e)),
             }
-            let mut projection = self.clone();
-            for v in &mut projection.vars {
+            let mut projection = self.vars.clone();
+            for v in &mut projection {
                 v.cost = 0.;
             }
-            let (mut p, vs) = projection.problem();
+            let (mut p, vs) = self.problem_with(&projection);
             for (&i, &t) in ints.iter().zip(&target) {
                 let delta = p.add_var(1., (0., f64::INFINITY));
                 for sign in [-1., 1.] {
@@ -181,7 +238,19 @@ impl Model {
     }
 
     pub fn intlinprog(&self, node_limit: usize) -> Result<Solution> {
+        self.mip_start(node_limit, None)
+    }
+
+    /// Seed branch-and-cut with an optional feasible primal solution.
+    pub fn mip_start(&self, node_limit: usize, start: Option<&[f64]>) -> Result<Solution> {
         self.validate(true, false)?;
+        if let Some(x) = start {
+            self.checked(x.to_vec(), Stats::default())
+                .map_err(|_| Error::InvalidModel)?;
+        }
+        self.presolved(|m| m.branch(node_limit, start))
+    }
+    fn branch(&self, node_limit: usize, start: Option<&[f64]>) -> Result<Solution> {
         let mut model = self.clone();
         let mut ints = vec![];
         for (j, v) in model.vars.iter_mut().enumerate() {
@@ -202,16 +271,24 @@ impl Model {
             microlp::Error::Unbounded => Error::UnboundedRelaxation,
             _ => lp_error(e),
         })?)?;
-        let mut stats = Stats::default();
-        let mut incumbent = None;
-        let cliques = model.cliques();
+        let mut stats = Stats {
+            root_bound: Some(root.objective()),
+            ..Stats::default()
+        };
+        let mut incumbent = start
+            .map(|x| model.checked(x.to_vec(), Stats::default()))
+            .transpose()?;
+        let mut cliques = vec![];
         for round in 0..4 {
             let x = values(&root, &vs);
             if ints.iter().all(|&j| (x[j] - x[j].round()).abs() < 1e-7) {
                 break;
             }
             if round == 0 {
-                incumbent = model.pump(x.clone(), &ints, &mut stats)?;
+                cliques = model.cliques();
+                if incumbent.is_none() {
+                    incumbent = model.pump(x.clone(), &ints, &mut stats)?;
+                }
             }
             let mut changed = false;
             let cuts = cliques
@@ -223,7 +300,8 @@ impl Model {
                         .rounding(&x)
                         .into_iter()
                         .map(|(r, pure)| (r, if pure { 1 } else { 2 })),
-                );
+                )
+                .chain(model.covers(&x).into_iter().map(|r| (r, 3)));
             for (r, kind) in cuts.take(64) {
                 if r.terms
                     .iter()
@@ -233,11 +311,12 @@ impl Model {
                 {
                     continue;
                 }
-                root = extend(&root, &vs, &r)?.ok_or(Error::Infeasible)?;
+                root = extend(root, &vs, &r)?.ok_or(Error::Infeasible)?;
                 match kind {
                     0 => stats.clique += 1,
                     1 => stats.gomory += 1,
-                    _ => stats.mir += 1,
+                    2 => stats.mir += 1,
+                    _ => stats.cover += 1,
                 }
                 changed = true;
             }
@@ -245,6 +324,7 @@ impl Model {
                 break;
             }
         }
+        stats.cut_bound = Some(root.objective());
         let mut stack = vec![root];
         while let Some(s) = stack.pop() {
             if stats.nodes >= node_limit {
@@ -252,10 +332,7 @@ impl Model {
             }
             stats.nodes += 1;
             let bound = s.objective();
-            if incumbent
-                .as_ref()
-                .is_some_and(|z| bound >= z.objective - 1e-8)
-            {
+            if incumbent.as_ref().is_some_and(|z| bound >= z.objective) {
                 continue;
             }
             let mut x = values(&s, &vs);
@@ -281,6 +358,10 @@ impl Model {
                 continue;
             }
             let frac = |j: usize| (x[j] - x[j].round()).abs();
+            if candidates.len() > 4 {
+                candidates.select_nth_unstable_by(4, |&a, &b| frac(b).total_cmp(&frac(a)));
+                candidates.truncate(4);
+            }
             candidates.sort_unstable_by(|&a, &b| frac(b).total_cmp(&frac(a)));
             let mut best = -1.;
             let mut children = vec![];
@@ -292,7 +373,7 @@ impl Model {
                         terms: vec![(j, sign)],
                         rhs: (sign * x[j]).floor(),
                     };
-                    if let Some(child) = extend(&s, &vs, &cut)? {
+                    if let Some(child) = extend(s.clone(), &vs, &cut)? {
                         if (sign * child.var_value(vs[j])) > cut.rhs + 1e-7 {
                             return Err(Error::Numerical);
                         }
@@ -313,8 +394,7 @@ impl Model {
             }
             stack.extend(children);
         }
-        let mut z = incumbent.ok_or(Error::Infeasible)?;
-        z.stats = stats;
-        Ok(z)
+        let z = incumbent.ok_or(Error::Infeasible)?;
+        self.checked(z.x, stats)
     }
 }

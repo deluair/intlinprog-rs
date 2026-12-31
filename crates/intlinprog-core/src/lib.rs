@@ -2,6 +2,8 @@
 use microlp::{ComparisonOp::*, OptimizationDirection::Minimize, Problem, Variable};
 use serde::{Deserialize, Serialize};
 mod mip;
+mod presolve;
+pub mod risk;
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -47,11 +49,25 @@ pub struct Model {
 #[derive(Debug, Serialize, Default)]
 pub struct Stats {
     pub nodes: usize,
+    pub removed_equalities: usize,
+    pub removed_cone_rows: usize,
+    pub max_violation: f64,
+    pub iterations: Option<u64>,
+    /// Simplex RHS shadow prices, inequalities followed by equalities.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub row_prices: Option<Vec<f64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reduced_costs: Option<Vec<f64>>,
+    pub dual_residual: Option<f64>,
+    pub absolute_gap: Option<f64>,
+    pub root_bound: Option<f64>,
+    pub cut_bound: Option<f64>,
     pub probes: usize,
     pub pump_steps: usize,
     pub gomory: usize,
     pub mir: usize,
     pub clique: usize,
+    pub cover: usize,
 }
 #[derive(Debug, Serialize)]
 pub struct Solution {
@@ -111,9 +127,11 @@ impl Model {
         Ok(())
     }
     fn problem(&self) -> (Problem, Vec<Variable>) {
+        self.problem_with(&self.vars)
+    }
+    fn problem_with(&self, vars: &[Var]) -> (Problem, Vec<Variable>) {
         let mut p = Problem::new(Minimize);
-        let vs: Vec<_> = self
-            .vars
+        let vs: Vec<_> = vars
             .iter()
             .map(|v| {
                 p.add_var(
@@ -132,30 +150,56 @@ impl Model {
         }
         (p, vs)
     }
-    fn checked(&self, x: Vec<f64>, stats: Stats) -> Result<Solution> {
-        let objective: f64 = self.vars.iter().zip(&x).map(|(v, t)| v.cost * t).sum();
-        let tol = 1e-6;
-        let violates = |residual: f64| !residual.is_finite() || residual > tol;
-        if !objective.is_finite()
-            || self.vars.iter().zip(&x).any(|(v, &t)| {
-                v.lower.is_some_and(|l| t < l - tol)
-                    || v.upper.is_some_and(|u| t > u + tol)
-                    || v.integer && t != t.round()
-            })
-            || self.le.iter().any(|r| violates(r.activity(&x) - r.rhs))
-            || self
-                .eq
-                .iter()
-                .any(|r| violates((r.activity(&x) - r.rhs).abs()))
-            || self.soc.iter().any(|c| {
-                let norm = c[1..]
-                    .iter()
-                    .fold(0f64, |s, r| s.hypot(r.rhs - r.activity(&x)));
-                violates(norm - (c[0].rhs - c[0].activity(&x)))
-            })
-        {
+    fn checked(&self, x: Vec<f64>, mut stats: Stats) -> Result<Solution> {
+        if x.len() != self.vars.len() || x.iter().any(|t| !t.is_finite()) {
             return Err(Error::Numerical);
         }
+        let mut objective = 0.;
+        let mut correction = 0.;
+        let mut max = 0f64;
+        let mut record = |v: f64| -> Result<()> {
+            if !v.is_finite() || v > 1e-6 {
+                return Err(Error::Numerical);
+            }
+            max = max.max(v);
+            Ok(())
+        };
+        for (v, &t) in self.vars.iter().zip(&x) {
+            if v.integer && t != t.round() {
+                return Err(Error::Numerical);
+            }
+            if let Some(l) = v.lower {
+                record(l - t)?
+            }
+            if let Some(u) = v.upper {
+                record(t - u)?
+            }
+            let y = v.cost * t;
+            let next = objective + y;
+            correction += if objective.abs() >= y.abs() {
+                (objective - next) + y
+            } else {
+                (y - next) + objective
+            };
+            objective = next;
+        }
+        objective += correction;
+        if !objective.is_finite() {
+            return Err(Error::Numerical);
+        }
+        for r in &self.le {
+            record(r.activity(&x) - r.rhs)?
+        }
+        for r in &self.eq {
+            record((r.activity(&x) - r.rhs).abs())?
+        }
+        for c in &self.soc {
+            let norm = c[1..]
+                .iter()
+                .fold(0f64, |s, r| s.hypot(r.rhs - r.activity(&x)));
+            record(norm - (c[0].rhs - c[0].activity(&x)))?;
+        }
+        stats.max_violation = max;
         Ok(Solution {
             objective,
             x,
@@ -183,19 +227,24 @@ impl Model {
         if let Some(x) = self.path_cover() {
             return self.checked(x, Stats::default());
         }
-        self.simplex_validated()
+        self.presolved(Self::simplex_validated)
     }
     /// Force the general sparse simplex even for a path covering model.
     pub fn simplex(&self) -> Result<Solution> {
         self.validate(false, false)?;
-        self.simplex_validated()
+        self.presolved(Self::simplex_validated)
     }
     fn simplex_validated(&self) -> Result<Solution> {
         let (p, vs) = self.problem();
         let s = optimal(p.solve().map_err(lp_error)?)?;
         self.checked(
             vs.iter().map(|&v| s.var_value(v)).collect(),
-            Stats::default(),
+            Stats {
+                iterations: Some(s.stats().lp_iterations),
+                row_prices: s.duals().map(<[f64]>::to_vec),
+                reduced_costs: vs.iter().map(|&v| s.reduced_cost(v)).collect(),
+                ..Stats::default()
+            },
         )
     }
     // Prefix value F_i(t) for x_i=t. Store only positive slopes, since the
@@ -264,49 +313,107 @@ impl Model {
     /// assert!((m.coneprog().unwrap().objective - 5.).abs() < 1e-6);
     /// ```
     pub fn coneprog(&self) -> Result<Solution> {
-        use clarabel::{algebra::CscMatrix, solver::*};
+        self.coneprog_with_tolerance(1e-8)
+    }
+    /// Set primal/dual feasibility and absolute/relative gap targets.
+    pub fn coneprog_with_tolerance(&self, tolerance: f64) -> Result<Solution> {
         self.validate(false, true)?;
+        if !(0.0 < tolerance && tolerance < 1.) {
+            return Err(Error::InvalidModel);
+        }
+        self.presolved(|m| {
+            let compact: Vec<_> = m
+                .soc
+                .iter()
+                .map(|c| presolve::compact_cone(c, m.vars.len()))
+                .collect();
+            if compact.iter().any(Option::is_some) {
+                let blocks: Vec<_> = m
+                    .soc
+                    .iter()
+                    .zip(&compact)
+                    .map(|(c, r)| r.as_deref().unwrap_or(c))
+                    .collect();
+                if let Ok(mut s) = m.conic(tolerance, &blocks) {
+                    s.stats.removed_cone_rows = m
+                        .soc
+                        .iter()
+                        .zip(blocks)
+                        .map(|(c, b)| c.len() - b.len())
+                        .sum();
+                    return Ok(s);
+                }
+            }
+            m.conic(
+                tolerance,
+                &m.soc.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+            )
+        })
+    }
+    fn conic(&self, tolerance: f64, blocks: &[&[Row]]) -> Result<Solution> {
+        use clarabel::{algebra::CscMatrix, solver::*};
         let n = self.vars.len();
-        let (mut ii, mut jj, mut aa, mut b) = (vec![], vec![], vec![], vec![]);
+        // Two linear passes over rows. Fill each CSC column in increasing
+        // row order, avoiding triplet sorting and duplicate index buffers.
         let mut cones = vec![];
-        let mut push = |terms: &[(usize, f64)], rhs: f64| {
-            for &(j, a) in terms {
-                ii.push(b.len());
-                jj.push(j);
-                aa.push(a);
+        let mut b = vec![];
+        let mut ptr = vec![0; n + 1];
+        type Sink<'a> = dyn FnMut(&[(usize, f64)], f64) + 'a;
+        let visit = |push: &mut Sink<'_>| {
+            for r in self.eq.iter().chain(&self.le) {
+                push(&r.terms, r.rhs)
+            }
+            for (j, v) in self.vars.iter().enumerate() {
+                if let Some(l) = v.lower {
+                    push(&[(j, -1.)], -l)
+                }
+                if let Some(u) = v.upper {
+                    push(&[(j, 1.)], u)
+                }
+            }
+            for r in blocks.iter().flat_map(|c| c.iter()) {
+                push(&r.terms, r.rhs)
+            }
+        };
+        visit(&mut |terms, rhs| {
+            for &(j, _) in terms {
+                ptr[j + 1] += 1
             }
             b.push(rhs);
-        };
+        });
         if !self.eq.is_empty() {
-            cones.push(ZeroConeT(self.eq.len()));
+            cones.push(ZeroConeT(self.eq.len()))
         }
-        for r in self.eq.iter().chain(&self.le) {
-            push(&r.terms, r.rhs);
-        }
-        let mut m = self.le.len();
-        for (j, v) in self.vars.iter().enumerate() {
-            if let Some(l) = v.lower {
-                push(&[(j, -1.)], -l);
-                m += 1;
-            }
-            if let Some(u) = v.upper {
-                push(&[(j, 1.)], u);
-                m += 1;
-            }
-        }
+        let m = b.len() - self.eq.len() - blocks.iter().map(|c| c.len()).sum::<usize>();
         if m > 0 {
-            cones.push(NonnegativeConeT(m));
+            cones.push(NonnegativeConeT(m))
         }
-        for c in &self.soc {
-            cones.push(SecondOrderConeT(c.len()));
-            for r in c {
-                push(&r.terms, r.rhs);
+        for c in blocks {
+            cones.push(SecondOrderConeT(c.len()))
+        }
+        for i in 1..=n {
+            ptr[i] += ptr[i - 1]
+        }
+        let mut next = ptr.clone();
+        let mut idx = vec![0; ptr[n]];
+        let mut val = vec![0.; ptr[n]];
+        let mut i = 0;
+        visit(&mut |terms, _| {
+            for &(j, a) in terms {
+                let k = next[j];
+                idx[k] = i;
+                val[k] = a;
+                next[j] += 1
             }
-        }
-        let a = CscMatrix::new_from_triplets(b.len(), n, ii, jj, aa);
+            i += 1;
+        });
+        let a = CscMatrix::new(b.len(), n, ptr, idx, val);
         let q: Vec<_> = self.vars.iter().map(|v| v.cost).collect();
         let settings = DefaultSettings {
             verbose: false,
+            tol_gap_abs: tolerance,
+            tol_gap_rel: tolerance,
+            tol_feas: tolerance,
             ..Default::default()
         };
         let mut solver =
@@ -314,7 +421,22 @@ impl Model {
                 .map_err(|_| Error::InvalidModel)?;
         solver.solve();
         match solver.solution.status {
-            SolverStatus::Solved => self.checked(solver.solution.x, Stats::default()),
+            SolverStatus::Solved => {
+                let s = solver.solution;
+                let gap = (s.obj_val - s.obj_val_dual).abs();
+                if !gap.is_finite() || !s.r_dual.is_finite() {
+                    return Err(Error::Numerical);
+                }
+                self.checked(
+                    s.x,
+                    Stats {
+                        iterations: Some(s.iterations.into()),
+                        dual_residual: Some(s.r_dual),
+                        absolute_gap: Some(gap),
+                        ..Stats::default()
+                    },
+                )
+            }
             SolverStatus::PrimalInfeasible => Err(Error::Infeasible),
             SolverStatus::DualInfeasible => Err(Error::DualInfeasible),
             _ => Err(Error::Numerical),
